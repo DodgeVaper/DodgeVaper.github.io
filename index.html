@@ -1,0 +1,787 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Мир из формул 8.0</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#000;color:#fff;font:14px/1.5 system-ui,sans-serif}
+  canvas{width:100%;height:100%;display:block;touch-action:none;outline:none}
+  #hud{position:fixed;left:12px;bottom:12px;padding:10px 14px;border-radius:10px;background:#0008}
+  input{width:180px;vertical-align:middle}
+  #lock{position:fixed;width:44px;height:44px;margin:-22px;border:2px solid #f55;border-radius:50%;pointer-events:none;display:none}
+  #hurt{position:fixed;inset:0;background:#f00;opacity:0;pointer-events:none}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hurt"></div>
+<div id="lock"></div>
+<div id="hud">
+  <div id="game"></div>
+  <div id="info"></div>
+  <label>Солнце <input id="sun" type="range" min="-0.3" max="0.9" step="0.001" value="0.18"></label>
+  <div>W/S или ↑/↓: нос вниз/вверх. A/D или ←/→: поворот.</div>
+  <div>Shift: форсаж. C: день/ночь. Q: чёткость. M: звук. R: заново. V: вид из кабины.</div>
+  <div>F или клик: ракета. G: гроза. B: бой с ботом. J: прыжок к другу.</div>
+  <div><button id="invite">Скопировать ссылку-приглашение</button> <span id="net">Подключаюсь…</span> Пробел: пауза.</div>
+</div>
+
+<script id="fs" type="x-shader/x-fragment">#version 300 es
+precision highp float;
+precision highp int;
+uniform vec2 res, look;
+uniform vec3 cam;
+uniform float time, sunH, boost;
+uniform vec3 plane;
+uniform mat3 M;
+uniform sampler2D map;
+uniform vec2 origin;
+uniform vec4 rings[2];
+uniform vec3 trail[32];
+uniform float cockpit, tilt, smoke, storm, flash;
+uniform vec4 balls[3], shot, boom, foe[4], foeShot;
+uniform mat3 E[4];
+out vec4 color;
+vec3 S, L, LC;
+float night;
+const vec3 MOON = vec3(-0.5025,0.5025,0.7035);
+
+float hash(vec2 p){
+  uvec2 q = uvec2(ivec2(p)) * uvec2(1597334673u, 3812015801u);
+  return float((q.x ^ q.y) * 1597334673u) / 4294967295.0;
+}
+vec3 noised(vec2 x){
+  vec2 i = floor(x), f = fract(x);
+  vec2 u = f*f*(3.0-2.0*f), du = 6.0*f*(1.0-f);
+  float a = hash(i), b = hash(i+vec2(1,0)), c = hash(i+vec2(0,1)), d = hash(i+vec2(1,1));
+  float k = a-b-c+d;
+  return vec3(a+(b-a)*u.x+(c-a)*u.y+k*u.x*u.y, du*(vec2(b-a,c-a)+k*u.yx));
+}
+float terrP(vec2 x, int oct){
+  vec2 p = x*0.012, d = vec2(0);
+  float a = 0.0, b = 1.0;
+  for(int i=0;i<oct;i++){
+    vec3 n = noised(p);
+    d += n.yz;
+    a += b*n.x/(1.0+dot(d,d));
+    b *= 0.5;
+    p = mat2(1.6,1.2,-1.2,1.6)*p;
+  }
+  return a*55.0-24.0;
+}
+float terr(vec2 x, int oct){ return texture(map,(x-origin)/1536.0+0.5).r; }
+float tree(vec2 x, float g){
+  float m = smoothstep(1.0,2.5,g)*(1.0-smoothstep(11.0,15.0,g))*smoothstep(0.45,0.6,texture(map,(x-origin)/1536.0+0.5).g);
+  if(m<=0.0) return 0.0;
+  vec2 c = floor(x*0.5);
+  vec2 o = 0.4+0.2*vec2(hash(c), hash(c+17.0));
+  float d = length(fract(x*0.5)-o)*2.0;
+  return m*max(0.0,1.0-d/0.8)*(1.6+2.0*hash(c+5.0));
+}
+float surf(vec2 x, int oct){ float g = terr(x,oct); return g+tree(x,g); }
+// точный рельеф только для освещения найденной точки
+float fine(vec2 x, int oct){ return terrP(x,oct)+tree(x,terr(x,oct)); }
+float trace(vec3 ro, vec3 rd, int steps){
+  float t = 1.0;
+  for(int i=0;i<steps;i++){
+    vec3 p = ro+rd*t;
+    if(rd.y>0.0 && p.y>90.0) return -1.0;
+    float g = terr(p.xz,7), h = p.y-g, k = 0.45;
+    if(h<5.0){ h -= tree(p.xz,g); k = 0.3; }
+    if(abs(h)<0.002*t) return t;
+    t += k*h;
+    if(t>600.0) return -1.0;
+  }
+  return t;
+}
+vec3 sky(vec3 rd){
+  float low = (1.0-smoothstep(0.05,0.5,sunH))*(1.0-night);
+  float up = max(rd.y,0.0);
+  float s = max(dot(rd,S),0.0);
+  vec3 col = mix(vec3(0.62,0.75,0.9), vec3(0.12,0.3,0.65), sqrt(up));
+  col = mix(col, vec3(0.006,0.01,0.028), night);
+  col = mix(col, vec3(1.0,0.45,0.22), low*exp(-5.0*up)*(0.4+0.6*s));
+  col += (vec3(1.0,0.7,0.4)*(0.35*pow(s,16.0)) + vec3(8.0,6.0,4.0)*pow(s,1500.0))*(1.0-night);
+  float m = max(dot(rd,MOON),0.0);
+  col += night*(vec3(2.0,2.2,2.5)*smoothstep(0.99975,0.9998,m) + vec3(0.05,0.07,0.12)*pow(m,60.0));
+  if(night>0.0 && rd.y>0.05){
+    vec2 p = rd.xz/(rd.y+0.15);
+    float band = exp(-14.0*abs(noised(p*0.8+vec2(time*0.02,0)).x-0.5));
+    float rays = 0.4+0.6*noised(vec2((p.x+p.y)*8.0, time*0.5)).x;
+    col += night*band*rays*smoothstep(0.05,0.2,rd.y)*mix(vec3(0.05,0.5,0.25), vec3(0.3,0.08,0.45), smoothstep(0.15,0.6,rd.y))*0.5;
+  }
+  if(rd.y>0.0){
+    vec2 q = rd.xz/(rd.y+0.4)*220.0;
+    col += night*step(0.996,hash(floor(q)))*smoothstep(0.45,0.1,length(fract(q)-0.5))*1.5;
+  }
+  if(rd.y>0.01){
+    vec2 p = rd.xz/rd.y*2.0 + time*0.03;
+    float c = 0.0, b = 0.5;
+    for(int i=0;i<5;i++){ c += b*noised(p).x; p *= 2.1; b *= 0.5; }
+    c = smoothstep(0.5,0.75,c)*smoothstep(0.01,0.2,rd.y);
+    col = mix(col, mix(mix(vec3(1.0), vec3(1.0,0.6,0.45), low), vec3(0.03,0.04,0.07), night), c*0.8);
+  }
+  return mix(col, vec3(0.12,0.14,0.17)*(1.0-0.8*night)+flash*0.5, storm*0.85);
+}
+vec3 fog(vec3 col, vec3 rd, float t){
+  vec3 flatDir = normalize(vec3(rd.x, 0.04, rd.z));
+  return mix(col, sky(flatDir), 1.0-exp(-pow(t*0.0032*(1.0+storm),1.7)));
+}
+vec3 land(vec3 p, float t){
+  int oct = t<60.0 ? 12 : (t<200.0 ? 10 : 8);
+  float e = max(0.04, t*0.0012), h = fine(p.xz,oct);
+  vec3 n = normalize(vec3(h-fine(p.xz+vec2(e,0),oct), e, h-fine(p.xz+vec2(0,e),oct)));
+  // мелкий рельеф камня и снега, гаснет с расстоянием, чтобы не рябило
+  float fade = exp(-t*0.012), near = exp(-t*0.04);
+  vec2 bump = noised(p.xz*1.7+p.y).yz*0.5*fade + noised(p.xz*6.0+p.y*3.0).yz*0.25*near;
+  n = normalize(n - vec3(bump.x,0,bump.y)*0.3);
+  float v = noised(p.xz*0.15).x;
+  vec3 base = mix(vec3(0.13,0.09,0.07), vec3(0.26,0.2,0.15), v);
+  float strata = noised(vec2(p.y*1.3+v*3.0, v*2.0)).x;
+  float grain = noised(p.xz*3.5+p.y*2.0).x;
+  base *= 1.0 + (strata-0.5)*0.7*(1.0-n.y) + (grain-0.5)*0.8*fade;
+  base = mix(base, vec3(0.07,0.13,0.03), smoothstep(0.7,0.9,n.y)*(1.0-smoothstep(10.0,22.0,p.y)));
+  base = mix(base, vec3(0.5,0.42,0.28), 1.0-smoothstep(0.3,1.5,p.y));
+  base = mix(base, vec3(0.8,0.83,0.9), smoothstep(20.5,22.5,p.y+8.0*v+3.0*(grain-0.5))*smoothstep(0.6,0.7,n.y));
+  float g = terr(p.xz,oct), th = tree(p.xz,g);
+  base = mix(base, mix(vec3(0.015,0.05,0.025), vec3(0.06,0.11,0.02), v), smoothstep(0.05,0.4,th));
+  float sh = 1.0, s = 1.0;
+  for(int i=0;i<40;i++){
+    vec3 q = p+L*s;
+    float d = q.y-surf(q.xz,6);
+    sh = min(sh, 12.0*d/s);
+    s += clamp(d,0.8,12.0);
+    if(sh<0.0 || q.y>90.0) break;
+  }
+  sh = clamp(sh,0.0,1.0);
+  return base*(LC*max(dot(n,L),0.0)*sh + mix(vec3(0.3,0.4,0.6), vec3(0.02,0.03,0.06), night)*(0.5+0.5*n.y));
+}
+float box(vec3 p, vec3 b){ vec3 d = abs(p)-b; return length(max(d,0.0))+min(max(d.x,max(d.y,d.z)),0.0); }
+float jet(vec3 q){
+  float z = clamp(q.z,-1.5,1.7);
+  float d = length(q-vec3(0,0,z)) - (0.27-0.22*smoothstep(0.3,1.7,z));
+  float ax = abs(q.x);
+  d = min(d, box(vec3(ax-0.9,q.y,q.z+ax*0.7-0.2), vec3(0.9,0.025,0.38-ax*0.12))-0.015);
+  d = min(d, box(vec3(ax-0.45,q.y,q.z+ax*0.6+1.25), vec3(0.45,0.02,0.18))-0.01);
+  d = min(d, box(vec3(q.x,q.y-0.45,q.z+q.y*0.7+0.95), vec3(0.025,0.35,0.24))-0.01);
+  return min(d, length((q-vec3(0,0.2,0.55))*vec3(1.6,1.6,0.7))-0.24);
+}
+void main(){
+  S = normalize(vec3(0.6, sunH, 0.75));
+  night = smoothstep(0.06,-0.12,sunH);
+  bool day = sunH>0.0;
+  L = day ? S : MOON;
+  LC = day ? mix(vec3(2.6,1.2,0.6), vec3(2.2,2.0,1.8), smoothstep(0.05,0.5,sunH))*smoothstep(0.0,0.1,sunH)
+           : vec3(0.12,0.17,0.3)*smoothstep(0.0,-0.12,sunH);
+  vec2 uv = (2.0*gl_FragCoord.xy-res)/res.y;
+  uv = vec2(uv.x*cos(tilt)+uv.y*sin(tilt), uv.y*cos(tilt)-uv.x*sin(tilt));
+  vec3 fw = vec3(sin(look.x)*cos(look.y), sin(look.y), cos(look.x)*cos(look.y));
+  vec3 rt = normalize(vec3(fw.z, 0, -fw.x));
+  vec3 rd = normalize(fw*1.6 + rt*uv.x + cross(fw,rt)*uv.y);
+  vec3 ro = cam;
+
+  float t = trace(ro, rd, 180);
+  float tw = rd.y<0.0 ? -ro.y/rd.y : -1.0;
+  vec3 col;
+  if(tw>0.0 && tw<600.0 && (t<0.0 || tw<t)){
+    vec3 p = ro+rd*tw;
+    vec2 w = noised(p.xz*0.5+time*0.7).yz + noised(p.xz*1.3-time).yz*0.5;
+    vec3 n = normalize(vec3(w.x*0.06/(1.0+tw*0.02), 1, w.y*0.06/(1.0+tw*0.02)));
+    vec3 r = reflect(rd,n);
+    r.y = abs(r.y);
+    float tr = trace(p, r, 60);
+    vec3 refl = tr<0.0 ? sky(r) : fog(land(p+r*tr, tr+tw), r, tr);
+    float f = 0.04+0.96*pow(1.0-max(dot(-rd,n),0.0), 5.0);
+    col = fog(mix(vec3(0.01,0.06,0.08), refl, f), rd, tw);
+  } else if(t>0.0) {
+    col = fog(land(ro+rd*t, t), rd, t);
+  } else {
+    col = sky(rd);
+  }
+  // кольца
+  float depth = (tw>0.0 && (t<0.0 || tw<t)) ? tw : (t>0.0 ? t : 1e5);
+  for(int i=0;i<2;i++){
+    vec3 n = vec3(sin(rings[i].w), 0, cos(rings[i].w));
+    float tr = dot(rings[i].xyz-ro,n)/dot(rd,n);
+    if(tr>0.0 && tr<depth){
+      float d = abs(length(ro+rd*tr-rings[i].xyz)-4.5);
+      vec3 c = i==0 ? vec3(3.0,1.8,0.2) : vec3(0.3,0.8,1.5);
+      col = mix(col, c, 1.0-smoothstep(0.25,0.25+tr*0.003,d));
+      col += c*0.12*exp(-d*2.5);
+    }
+  }
+  col *= 1.0-0.35*storm;
+  col += flash*storm*vec3(0.25,0.28,0.35);
+  // воздушные шары
+  for(int i=0;i<3;i++){
+    vec3 o = ro-balls[i].xyz;
+    float bq = dot(o,rd), h = bq*bq-dot(o,o)+6.25, th = -bq-sqrt(max(h,0.0));
+    if(h>0.0 && th>0.0 && th<depth){
+      vec3 n = (o+rd*th)/2.5;
+      vec3 c = i==0 ? vec3(0.8,0.05,0.04) : (i==1 ? vec3(0.8,0.5,0.02) : vec3(0.35,0.05,0.7));
+      col = c*(LC*max(dot(n,L),0.0)*(1.0-0.7*storm) + 0.35) + sky(reflect(rd,n))*0.12;
+      depth = th;
+    }
+  }
+  // ракета и взрыв
+  if(shot.w>0.0){
+    vec3 q = shot.xyz-ro;
+    float k = dot(q,rd);
+    if(k>0.0 && k<depth) col += vec3(3.0,1.6,0.5)*exp(-dot(q-rd*k,q-rd*k)*6.0);
+  }
+  if(boom.w<1.0){
+    vec3 q = boom.xyz-ro;
+    float k = max(dot(q,rd),0.0), d = length(q-rd*k), rad = 1.0+boom.w*7.0;
+    if(k<depth+rad) col += vec3(3.0,1.3,0.3)*(1.0-boom.w)*(exp(-d*d/rad)+exp(-abs(d-rad)*3.0));
+  }
+  // противник и его выстрел
+  for(int j=0;j<4;j++){
+  if(foe[j].w>0.0){
+    vec3 o = ro-foe[j].xyz;
+    float bq = dot(o,rd), h = bq*bq-dot(o,o)+6.25;
+    if(h>0.0){
+      float tj = max(-bq-sqrt(h),0.0);
+      for(int i=0;i<50;i++){
+        vec3 q = (o+rd*tj)*E[j];
+        float d = jet(q);
+        if(d<0.003+tj*0.0006){
+          if(tj<depth){
+            vec2 e = vec2(0.01,0);
+            vec3 n = E[j]*normalize(vec3(jet(q+e.xyy), jet(q+e.yxy), jet(q+e.yyx))-d);
+            vec3 paint = j==0 ? vec3(0.55,0.04,0.03) : (j==1 ? vec3(0.03,0.15,0.6) : (j==2 ? vec3(0.04,0.45,0.08) : vec3(0.65,0.45,0.02)));
+            col = paint*(LC*max(dot(n,L),0.0)+0.3) + sky(reflect(rd,n))*0.1;
+            depth = tj;
+          }
+          break;
+        }
+        tj += d;
+        if(tj>-bq+2.5) break;
+      }
+    }
+  }
+  }
+  if(foeShot.w>0.0){
+    vec3 q = foeShot.xyz-ro;
+    float k = dot(q,rd);
+    if(k>0.0 && k<depth) col += vec3(3.0,0.2,0.3)*exp(-dot(q-rd*k,q-rd*k)*5.0);
+  }
+  // следы с концов крыльев
+  float mist = 0.0;
+  for(int i=0;i<30;i++){
+    int j = i<15 ? i : i+1;
+    vec3 a = trail[j], d = trail[j+1]-a, w = ro-a;
+    float bb = dot(rd,d);
+    float k = clamp((dot(d,w)-bb*dot(rd,w))/max(dot(d,d)-bb*bb,1e-4), 0.0, 1.0);
+    vec3 q = a+d*k-ro;
+    float tq = dot(q,rd);
+    if(tq>0.5 && tq<depth){
+      vec3 off = q-rd*tq;
+      mist = max(mist, exp(-dot(off,off)*40.0)*(1.0-(float(i%15)+k)/15.0));
+    }
+  }
+  col = mix(col, mix(vec3(0.9,0.92,0.95), vec3(0.12,0.16,0.26), night), mist*smoke);
+  // самолёт
+  vec3 oc = ro-plane;
+  float b = dot(oc,rd), disc = b*b-dot(oc,oc)+6.25;
+  if(disc>0.0 && cockpit<0.5){
+    float tj = max(-b-sqrt(disc),0.0);
+    for(int i=0;i<60;i++){
+      vec3 q = (oc+rd*tj)*M;
+      float d = jet(q);
+      if(d<0.003){
+        vec2 e = vec2(0.004,0);
+        vec3 n = M*normalize(vec3(jet(q+e.xyy), jet(q+e.yxy), jet(q+e.yyx))-d);
+        vec3 base = (length((q-vec3(0,0.2,0.55))*vec3(1.6,1.6,0.7))<0.26) ? vec3(0.02,0.05,0.09) : vec3(0.25,0.28,0.32);
+        col = base*(LC*max(dot(n,L),0.0)+mix(vec3(0.35,0.45,0.65), vec3(0.04,0.05,0.09), night));
+        col += sky(reflect(rd,n))*0.2;
+        if(abs(q.x)>1.7) col += (q.x>0.0 ? vec3(0,2,0.3) : vec3(2,0.1,0))*night;
+        break;
+      }
+      tj += d;
+      if(tj>-b+2.5) break;
+    }
+  }
+  // пламя двигателя
+  vec3 tail = plane - M[2]*1.9 - ro;
+  float along = max(dot(tail,rd),0.0);
+  col += (1.0-cockpit)*vec3(1.0,0.45,0.12)*(0.25+1.5*boost)*exp(-dot(tail-rd*along, tail-rd*along)*18.0);
+  if(storm>0.0){
+    vec2 q = gl_FragCoord.xy/res.y;
+    vec2 c = vec2((q.x+q.y*0.12-tilt*q.y)*130.0, q.y*9.0+time*16.0);
+    c.y += hash(vec2(floor(c.x),3.0))*7.0;
+    float drop = step(0.9,hash(floor(c)))*smoothstep(0.5,0.1,abs(fract(c.x)-0.5))*fract(c.y);
+    col += drop*storm*(0.18+flash*0.3);
+  }
+  col = col/(1.0+col*0.25);
+  color = vec4(pow(col, vec3(0.4545)), 1);
+}
+</script>
+
+<script>
+const $ = id => document.getElementById(id);
+const size = (new Blob([document.documentElement.outerHTML]).size / 1024).toFixed(1);
+const canvas = $("c"), gl = canvas.getContext("webgl2", { powerPreference: "high-performance" });
+
+function shader(type, src) {
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src);
+  gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+
+try {
+  if (!gl) throw new Error("Нет WebGL2");
+  if (!gl.getExtension("EXT_color_buffer_float") || !gl.getExtension("OES_texture_float_linear")) throw new Error("Видеокарта не поддерживает float-текстуры");
+  const prog = gl.createProgram();
+  gl.attachShader(prog, shader(gl.VERTEX_SHADER,
+    "#version 300 es\nvoid main(){gl_Position=vec4(vec2((gl_VertexID<<1)&2,gl_VertexID&2)*2.0-1.0,0,1);}"));
+  gl.attachShader(prog, shader(gl.FRAGMENT_SHADER, $("fs").textContent));
+  gl.linkProgram(prog);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+  gl.useProgram(prog);
+  const U = n => gl.getUniformLocation(prog, n);
+  const uRes = U("res"), uLook = U("look"), uCam = U("cam"), uTime = U("time"), uSun = U("sunH");
+  // карта высот: считается видеокартой и хранится только в видеопамяти
+  const src = $("fs").textContent;
+  const bake = gl.createProgram();
+  gl.attachShader(bake, shader(gl.VERTEX_SHADER,
+    "#version 300 es\nvoid main(){gl_Position=vec4(vec2((gl_VertexID<<1)&2,gl_VertexID&2)*2.0-1.0,0,1);}"));
+  gl.attachShader(bake, shader(gl.FRAGMENT_SHADER,
+    "#version 300 es\nprecision highp float;precision highp int;uniform vec2 origin;out vec4 color;\n" +
+    src.slice(src.indexOf("float hash"), src.indexOf("float terr(vec2")) +
+    "void main(){vec2 x=origin+(gl_FragCoord.xy/2048.0-0.5)*1536.0;color=vec4(terrP(x,7),noised(x*0.035).x,0,1);}"));
+  gl.linkProgram(bake);
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RG32F, 2048, 2048);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  const fbo = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+  let ox = 1e9, oz = 1e9;
+  function bakeMap(px, pz) {
+    if (Math.abs(px - ox) < 120 && Math.abs(pz - oz) < 120) return;
+    ox = px; oz = pz;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.viewport(0, 0, 2048, 2048);
+    gl.useProgram(bake);
+    gl.uniform2f(gl.getUniformLocation(bake, "origin"), ox, oz);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.useProgram(prog);
+    gl.uniform2f(U("origin"), ox, oz);
+  }
+  const uRings = U("rings");
+
+  // кольца
+  let rings, score, elapsed, best = 0;
+  function nextRing(prev) {
+    const a = prev.a + (Math.random() - 0.5) * 1.1;
+    const rx = prev.x + Math.sin(a) * 70, rz = prev.z + Math.cos(a) * 70;
+    return { x: rx, z: rz, a, y: Math.max(ground(rx, rz), 0) + 12 + Math.random() * 8 };
+  }
+  function restart() {
+    const first = nextRing({ x, z, a: yaw });
+    rings = [first, nextRing(first)];
+    score = 0; elapsed = 0;
+  }
+  function play(dt) {
+    const g = rings[0], nx = Math.sin(g.a), nz = Math.cos(g.a);
+    if (score < 10) elapsed += dt;
+    if ((x - g.x) * nx + (z - g.z) * nz > 0) {
+      if (Math.hypot(x - g.x, y - g.y, z - g.z) < 5.5 && score < 10) {
+        score++;
+        ding();
+        if (score === 10 && (!best || elapsed < best)) best = elapsed;
+      }
+      rings = [rings[1], nextRing(rings[1])];
+    }
+    const t = rings[0];
+    const side = Math.sin(Math.atan2(t.x - x, t.z - z) - yaw);
+    const hint = (side > 0.2 ? "правее" : side < -0.2 ? "левее" : "прямо") + (t.y - y > 3 ? ", выше" : y - t.y > 3 ? ", ниже" : "");
+    $("game").textContent = score < 10
+      ? `Кольца ${score}/10, ${elapsed.toFixed(1)} с. Цель: ${hint}`
+      : `Финиш: ${elapsed.toFixed(1)} с, рекорд ${best.toFixed(1)} с. R: ещё раз`;
+  }
+
+  // звук: всё синтезируется, без файлов
+  let audio, engine, filter, wind, volume, muted = false;
+  function startAudio() {
+    if (audio) return;
+    audio = new AudioContext();
+    volume = audio.createGain();
+    volume.connect(audio.destination);
+    filter = audio.createBiquadFilter();
+    filter.frequency.value = 300;
+    const eg = audio.createGain();
+    eg.gain.value = 0.12;
+    filter.connect(eg).connect(volume);
+    engine = [55, 55.7].map(f => {
+      const o = audio.createOscillator();
+      o.type = "sawtooth"; o.frequency.value = f; o.connect(filter); o.start();
+      return o;
+    });
+    const buf = audio.createBuffer(1, audio.sampleRate * 2, audio.sampleRate);
+    buf.getChannelData(0).forEach((_, i, a) => a[i] = Math.random() * 2 - 1);
+    const noise = audio.createBufferSource();
+    noise.buffer = buf; noise.loop = true;
+    const band = audio.createBiquadFilter();
+    band.type = "bandpass"; band.frequency.value = 600;
+    wind = audio.createGain();
+    noise.connect(band).connect(wind).connect(volume);
+    noise.start();
+  }
+  function sound(boost, quiet) {
+    if (!audio) return;
+    engine.forEach((o, i) => o.frequency.value = 55 + i * 0.7 + boost * 45);
+    filter.frequency.value = 300 + boost * 900;
+    wind.gain.value = 0.05 + boost * 0.15;
+    volume.gain.value = muted || quiet ? 0 : 1;
+  }
+  function ding() {
+    if (!audio) return;
+    const o = audio.createOscillator(), g = audio.createGain(), t = audio.currentTime;
+    o.frequency.setValueAtTime(880, t);
+    o.frequency.setValueAtTime(1320, t + 0.08);
+    g.gain.setValueAtTime(0.2, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + 0.4);
+    o.connect(g).connect(volume);
+    o.start(t); o.stop(t + 0.4);
+  }
+
+  let fire = false, rain = false, wet = 0, bolt = 0, popped = 0, balls, shot = null, boom = [0, 0, 0, 1];
+  canvas.addEventListener("pointerdown", () => { startAudio(); fire = true; });
+  function newBall() {
+    const a = yaw + (Math.random() - 0.5) * 1.2, d = 80 + Math.random() * 90;
+    const bx = x + Math.sin(a) * d, bz = z + Math.cos(a) * d;
+    return [bx, Math.max(ground(bx, bz), 0) + 8 + Math.random() * 18, bz, 0];
+  }
+  function rumble(vol, dur) {
+    if (!audio) return;
+    const buf = audio.createBuffer(1, audio.sampleRate * dur, audio.sampleRate);
+    buf.getChannelData(0).forEach((_, i, a) => a[i] = (Math.random() * 2 - 1) * (1 - i / a.length) ** 2);
+    const src = audio.createBufferSource(), low = audio.createBiquadFilter(), g = audio.createGain();
+    src.buffer = buf; low.frequency.value = 250; g.gain.value = vol;
+    src.connect(low).connect(g).connect(volume);
+    src.start();
+  }
+  function combat(dt, f) {
+    if (fire && !shot) { shot = { p: [x, y - 0.3, z], v: [...f], life: 2.5 }; rumble(0.5, 0.4); }
+    fire = false;
+    if (shot) {
+      // лёгкое самонаведение на шар перед ракетой
+      for (const b of [...[...peers.values()].map(o => o.p), ...(foe ? [foe.p] : []), ...balls]) {
+        const d = [0, 1, 2].map(i => b[i] - shot.p[i]), len = Math.hypot(...d);
+        if (len < 90 && d.reduce((s, v, i) => s + v * shot.v[i], 0) / len > 0.93) {
+          shot.v = shot.v.map((v, i) => v + (d[i] / len - v) * Math.min(1, dt * 6));
+          break;
+        }
+      }
+      shot.p = shot.p.map((p, i) => p + shot.v[i] * 100 * dt);
+      shot.life -= dt;
+      const hit = balls.findIndex(b => Math.hypot(b[0] - shot.p[0], b[1] - shot.p[1], b[2] - shot.p[2]) < 4);
+      if (hit >= 0) {
+        boom = [...balls[hit].slice(0, 3), 0];
+        balls[hit] = newBall();
+        popped++; shot = null; rumble(1.5, 1);
+      } else if (shot.life < 0) shot = null;
+    }
+    boom[3] = Math.min(1, boom[3] + dt * 1.4);
+    balls = balls.map(b => (b[0] - x) * f[0] + (b[2] - z) * f[2] < -30 || Math.hypot(b[0] - x, b[2] - z) > 260 ? newBall() : b);
+    wet += ((rain ? 1 : 0) - wet) * Math.min(1, dt);
+    bolt = Math.max(0, bolt - dt * 4);
+    if (rain && Math.random() < dt * 0.2) { bolt = 1; setTimeout(() => rumble(2, 2.5), 400 + Math.random() * 900); }
+  }
+  let battle = false, foe = null, bullet = null, hp = 5, kills = 0, reload = 3, pain = 0;
+  const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+  function newFoe() {
+    const p = [x + Math.sin(yaw) * 90, y + 5, z + Math.cos(yaw) * 90];
+    return { p, yaw: yaw + 1.5, pitch: 0, roll: 0, hp: 2 };
+  }
+  function duel(dt, cam, lookPitch, tilt) {
+    if (battle && !foe) foe = newFoe();
+    if (!battle) { foe = null; bullet = null; }
+    pain = Math.max(0, pain - dt * 2);
+    $("hurt").style.opacity = pain * 0.35;
+    let E = [1, 0, 0, 0, 1, 0, 0, 0, 1];
+    if (foe) {
+      const me = [x, y, z], d = dist(me, foe.p);
+      // держится впереди и виляет; издалека разворачивается к игроку
+      const tx = x + Math.sin(yaw) * 45 + Math.sin(time * 0.7) * 35, tz = z + Math.cos(yaw) * 45 + Math.cos(time * 0.9) * 35;
+      const diff = Math.atan2(tx - foe.p[0], tz - foe.p[2]) - foe.yaw;
+      const turn = Math.max(-1, Math.min(1, Math.atan2(Math.sin(diff), Math.cos(diff))));
+      foe.roll += (turn * 0.9 - foe.roll) * Math.min(1, dt * 3);
+      foe.yaw += foe.roll * dt;
+      const floor = Math.max(ground(foe.p[0], foe.p[2]), 0) + 8;
+      foe.pitch = Math.max(-0.4, Math.min(0.4, (Math.max(y + Math.sin(time) * 8, floor) - foe.p[1]) * 0.04));
+      const v = d > 120 ? 35 : 18;
+      const ff = [Math.sin(foe.yaw) * Math.cos(foe.pitch), Math.sin(foe.pitch), Math.cos(foe.yaw) * Math.cos(foe.pitch)];
+      foe.p = foe.p.map((p, i) => p + ff[i] * v * dt);
+      foe.p[1] = Math.max(foe.p[1], floor - 3);
+      const rr = [Math.cos(foe.yaw) * Math.cos(foe.roll), -Math.sin(foe.roll), -Math.sin(foe.yaw) * Math.cos(foe.roll)];
+      const uu = [ff[1] * rr[2] - ff[2] * rr[1], ff[2] * rr[0] - ff[0] * rr[2], ff[0] * rr[1] - ff[1] * rr[0]];
+      E = [...rr, ...uu, ...ff];
+      reload -= dt;
+      if (reload < 0 && !bullet && d < 100) {
+        bullet = { p: [...foe.p], v: me.map((m, i) => (m - foe.p[i]) / d), life: 3 };
+        reload = 2;
+      }
+      if (shot && dist(shot.p, foe.p) < 4) {
+        boom = [...foe.p, 0];
+        shot = null;
+        rumble(1.5, 1);
+        if (--foe.hp <= 0) { kills++; foe = newFoe(); }
+      }
+    }
+    if (bullet) {
+      bullet.p = bullet.p.map((p, i) => p + bullet.v[i] * 55 * dt);
+      bullet.life -= dt;
+      if (dist(bullet.p, [x, y, z]) < 2.2) {
+        bullet = null; pain = 1; rumble(2, 0.6);
+        if (--hp <= 0) { boom = [x, y, z, 0]; hp = 5; kills = 0; foe = newFoe(); }
+      } else if (bullet.life < 0) bullet = null;
+    }
+    // красный маркер на противнике
+    let shown = false;
+    if (foe) {
+      const fw = [Math.sin(yaw) * Math.cos(lookPitch), Math.sin(lookPitch), Math.cos(yaw) * Math.cos(lookPitch)];
+      const rt = [Math.cos(yaw), 0, -Math.sin(yaw)];
+      const up = [-fw[1] * Math.sin(yaw), Math.cos(lookPitch), -fw[1] * Math.cos(yaw)];
+      const q = foe.p.map((p, i) => p - cam[i]);
+      const dot = a => a[0] * q[0] + a[1] * q[1] + a[2] * q[2];
+      const depth = dot(fw);
+      if (depth > 1) {
+        const a = dot(rt) * 1.6 / depth, b = dot(up) * 1.6 / depth, c = Math.cos(tilt), n = Math.sin(tilt);
+        $("lock").style.left = innerWidth / 2 + (a * c - b * n) * innerHeight / 2 + "px";
+        $("lock").style.top = innerHeight / 2 - (a * n + b * c) * innerHeight / 2 + "px";
+        shown = true;
+      }
+      $("game").textContent += `. Броня ${hp}/5, сбито ${kills}` + (depth > 1 ? "" : ", враг сзади");
+    }
+    $("lock").style.display = shown ? "block" : "none";
+    gl.uniform4fv(U("foe"), foe ? [...foe.p, 1] : [0, 0, 0, 0]);
+    gl.uniform4fv(U("foeShot"), bullet ? [...bullet.p, 1] : [0, 0, 0, 0]);
+    gl.uniformMatrix3fv(U("E"), false, E);
+  }
+  // сеть: игроки соединяются напрямую (WebRTC), своего сервера нет
+  const peers = new Map();
+  let sendState, sendHit, sendDown, frags = 0, sendIn = 0, jump = false;
+  if (!location.hash) location.hash = Math.random().toString(36).slice(2, 8);
+  $("invite").onclick = async () => {
+    $("invite").blur();
+    try { await navigator.clipboard.writeText(location.href); $("invite").textContent = "Скопировано"; }
+    catch { $("invite").textContent = "Скопируй адрес из строки браузера"; }
+  };
+  addEventListener("hashchange", () => location.reload());
+  import("https://esm.run/trystero@0.27.0").then(({ joinRoom }) => {
+    const room = joinRoom({ appId: "mir-iz-formul-v8" }, location.hash.slice(1));
+    const state = room.makeAction("state"), hit = room.makeAction("hit"), down = room.makeAction("down");
+    sendState = d => state.send(d);
+    sendHit = id => hit.send(1, { target: id });
+    sendDown = id => down.send(1, { target: id });
+    const nums = (a, n) => Array.isArray(a) && a.length === n && a.every(Number.isFinite);
+    state.onMessage((d, { peerId }) => {
+      if (!nums(d?.p, 3) || !nums(d.a, 3)) return;
+      const o = peers.get(peerId) || { p: d.p, a: d.a };
+      Object.assign(o, { to: d.p, ta: d.a, m: nums(d.m, 3) ? d.m : null, seen: performance.now() });
+      peers.set(peerId, o);
+    });
+    hit.onMessage((_, { peerId }) => {
+      pain = 1; rumble(2, 0.6);
+      if (--hp <= 0) { boom = [x, y, z, 0]; hp = 5; y = 70; sendDown(peerId); }
+    });
+    down.onMessage(() => { frags++; ding(); });
+    room.onPeerLeave(({ peerId }) => peers.delete(peerId));
+    $("net").textContent = "Жду друзей";
+  }).catch(() => $("net").textContent = "Сеть недоступна, играем в одиночку");
+
+  function net(dt) {
+    const now = performance.now(), k = Math.min(1, dt * 12);
+    for (const [id, o] of peers) if (now - o.seen > 4000) peers.delete(id);
+    sendIn -= dt;
+    if (sendState && sendIn < 0) {
+      sendIn = 0.066;
+      sendState({ p: [x, y, z], a: [yaw, pitch, roll], m: shot ? shot.p : null });
+    }
+    let n = 1, missile = null;
+    for (const [id, o] of peers) {
+      o.p = o.p.map((v, i) => v + (o.to[i] - v) * k);
+      o.a = o.a.map((v, i) => v + (o.ta[i] - v) * k);
+      missile = missile || o.m;
+      if (shot && dist(shot.p, o.p) < 4.5) {
+        boom = [...o.p, 0]; shot = null; rumble(1.5, 1); sendHit(id);
+      }
+      if (n < 4) {
+        const [ya, pa, ro] = o.a;
+        const ff = [Math.sin(ya) * Math.cos(pa), Math.sin(pa), Math.cos(ya) * Math.cos(pa)];
+        const r0 = [Math.cos(ya), 0, -Math.sin(ya)];
+        const u0 = [-ff[1] * Math.sin(ya), Math.cos(pa), -ff[1] * Math.cos(ya)];
+        const rr = r0.map((v, i) => v * Math.cos(ro) - u0[i] * Math.sin(ro));
+        const uu = u0.map((v, i) => v * Math.cos(ro) + r0[i] * Math.sin(ro));
+        gl.uniform4fv(U(`foe[${n}]`), [...o.p, 1]);
+        gl.uniformMatrix3fv(U(`E[${n}]`), false, [...rr, ...uu, ...ff]);
+        n++;
+      }
+    }
+    for (; n < 4; n++) gl.uniform4fv(U(`foe[${n}]`), [0, 0, 0, 0]);
+    if (!bullet && missile) gl.uniform4fv(U("foeShot"), [...missile, 1]);
+    const first = peers.values().next().value;
+    if (first) {
+      if (jump) {
+        yaw = first.a[0];
+        x = first.p[0] - Math.sin(yaw) * 25; y = first.p[1]; z = first.p[2] - Math.cos(yaw) * 25;
+        trails = null;
+      }
+      const side = Math.sin(Math.atan2(first.p[0] - x, first.p[2] - z) - yaw);
+      $("net").textContent = `Друзей: ${peers.size}, сбито: ${frags}, броня ${hp}/5. Друг в ${Math.round(dist(first.p, [x, y, z]))} м ${side > 0.2 ? "справа" : side < -0.2 ? "слева" : "по курсу"}`;
+    } else if (sendState) $("net").textContent = "Жду друзей";
+    jump = false;
+  }
+  let sharp = false, inside = false, trails, since = 0;
+  const uPlane = U("plane"), uM = U("M"), uBoost = U("boost");
+
+  // та же формула рельефа, что в шейдере: по ней считаются столкновения
+  const hash = (x, z) => (Math.imul(Math.imul(x, 1597334673) ^ Math.imul(z, 3812015801 | 0), 1597334673) >>> 0) / 4294967295;
+  function ground(wx, wz) {
+    let px = wx * 0.012, pz = wz * 0.012, dx = 0, dz = 0, a = 0, b = 1;
+    for (let i = 0; i < 7; i++) {
+      const ix = Math.floor(px), iz = Math.floor(pz), fx = px - ix, fz = pz - iz;
+      const ux = fx * fx * (3 - 2 * fx), uz = fz * fz * (3 - 2 * fz);
+      const p = hash(ix, iz), q = hash(ix + 1, iz), r = hash(ix, iz + 1), t = hash(ix + 1, iz + 1), k = p - q - r + t;
+      dx += 6 * fx * (1 - fx) * (q - p + k * uz);
+      dz += 6 * fz * (1 - fz) * (r - p + k * ux);
+      a += b * (p + (q - p) * ux + (r - p) * uz + k * ux * uz) / (1 + dx * dx + dz * dz);
+      b *= 0.5;
+      [px, pz] = [1.6 * px - 1.2 * pz, 1.2 * px + 1.6 * pz];
+    }
+    return a * 55 - 24;
+  }
+
+  let yaw = 0, pitch = 0, roll = 0, x = 0, y = 30, z = 0, time = 0, boost = 0;
+  let paused = false, cycle = false, dir = -1;
+  let scale = 0.45, last = performance.now(), frames = 0, mark = last;
+  const keys = {};
+  addEventListener("keydown", e => {
+    keys[e.code] = true;
+    startAudio();
+    if (e.code === "KeyQ") sharp = !sharp;
+    if (e.code === "KeyV") inside = !inside;
+    if (e.code === "KeyG") rain = !rain;
+    if (e.code === "KeyJ") jump = true;
+    if (e.code === "KeyB") { battle = !battle; hp = 5; }
+    if (e.code === "KeyF" && !e.repeat) fire = true;
+    if (e.code === "KeyM") muted = !muted;
+    if (e.code === "KeyR") restart();
+    if (e.code === "Space" || e.code.startsWith("Arrow")) e.preventDefault();
+    if (e.code === "Space") paused = !paused;
+    if (e.code === "KeyC") cycle = !cycle;
+  });
+  addEventListener("keyup", e => keys[e.code] = false);
+  addEventListener("blur", () => { for (const k in keys) keys[k] = false; });
+  $("sun").onchange = () => $("sun").blur();
+  const axis = (a, b, c, d) => (keys[a] || keys[b] ? 1 : 0) - (keys[c] || keys[d] ? 1 : 0);
+
+  function frame(now) {
+    const dt = Math.min((now - last) / 1000, 0.1);
+    last = now;
+    if (!paused) {
+      time += dt;
+      let pad = null;
+      try { pad = [...navigator.getGamepads()].find(Boolean); } catch { /* геймпад запрещён политикой страницы */ }
+      const stick = n => pad && Math.abs(pad.axes[n]) > 0.15 ? pad.axes[n] : 0;
+      const turn = axis("KeyD", "ArrowRight", "KeyA", "ArrowLeft") || stick(0);
+      const climb = axis("KeyS", "ArrowDown", "KeyW", "ArrowUp") || stick(1);
+      if (pad?.buttons[0]?.pressed) fire = true;
+      const gas = keys.ShiftLeft || keys.ShiftRight ? 1 : (pad?.buttons[7]?.value || 0);
+      const k = Math.min(1, dt * 4);
+      roll += (turn * 0.9 - roll) * k;
+      pitch += (climb * 0.55 - pitch) * k * 0.6;
+      boost += (gas - boost) * k;
+      yaw += roll * dt * 1.1;
+      const v = (14 + 26 * boost) * dt;
+      x += Math.sin(yaw) * Math.cos(pitch) * v;
+      z += Math.cos(yaw) * Math.cos(pitch) * v;
+      y = Math.min(75, y + Math.sin(pitch) * v);
+      y = Math.max(y, Math.max(ground(x, z), 0) + 5);
+      if (cycle) {
+        let s = +$("sun").value + dir * dt * 0.04;
+        if (s <= -0.3 || s >= 0.9) dir = -dir;
+        $("sun").value = s;
+      }
+    }
+    if (!rings) restart();
+    if (!paused) play(dt);
+    sound(boost, paused);
+    bakeMap(x, z);
+    if (sharp) scale = devicePixelRatio;
+    const f = [Math.sin(yaw) * Math.cos(pitch), Math.sin(pitch), Math.cos(yaw) * Math.cos(pitch)];
+    const r0 = [Math.cos(yaw), 0, -Math.sin(yaw)];
+    const u0 = [f[1] * r0[2] - f[2] * r0[1], f[2] * r0[0] - f[0] * r0[2], f[0] * r0[1] - f[1] * r0[0]];
+    const r = r0.map((v, i) => v * Math.cos(roll) - u0[i] * Math.sin(roll));
+    const u = u0.map((v, i) => v * Math.cos(roll) + r0[i] * Math.sin(roll));
+    const cx = x - f[0] * 8, cz = z - f[2] * 8;
+    const cy = Math.max(y - f[1] * 8 + 2.4, Math.max(ground(cx, cz), 0) + 4.5);
+    const w = Math.round(innerWidth * scale), h = Math.round(innerHeight * scale);
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+    gl.viewport(0, 0, w, h);
+    gl.uniform2f(uRes, w, h);
+    if (!balls) balls = [newBall(), newBall(), newBall()];
+    if (!paused) {
+      combat(dt, f);
+      $("game").textContent = $("game").textContent.split(" | ")[0] +
+        ` | Шары: ${popped}. Высота ${Math.round(y)}, скорость ${Math.round(14 + 26 * boost)}`;
+      duel(dt, inside ? [x + f[0] + u[0] * 0.4, y + f[1] + u[1] * 0.4, z + f[2] + u[2] * 0.4] : [cx, cy, cz],
+        inside ? pitch : pitch * 0.7 - 0.13, inside ? roll : 0);
+      net(dt);
+    }
+    gl.uniform4fv(U("balls"), balls.flat());
+    gl.uniform4fv(U("shot"), shot ? [...shot.p, 1] : [0, 0, 0, 0]);
+    gl.uniform4fv(U("boom"), boom);
+    gl.uniform1f(U("storm"), wet);
+    gl.uniform1f(U("flash"), bolt);
+    gl.uniform2f(uLook, yaw, inside ? pitch : pitch * 0.7 - 0.13);
+    const tips = [1.8, -1.8].map(w => [x, y, z].map((p, i) => p + r[i] * w - f[i] * 0.9));
+    if (!trails) trails = tips.map(t => Array(16).fill(t));
+    since += paused ? 0 : dt;
+    const add = since > 0.05;
+    if (add) since = 0;
+    trails.forEach((line, i) => {
+      if (add) { line.unshift(tips[i]); line.pop(); }
+      else line[0] = tips[i];
+    });
+    gl.uniform3fv(U("trail"), trails.flat(2));
+    gl.uniform1f(U("cockpit"), inside ? 1 : 0);
+    gl.uniform1f(U("tilt"), inside ? roll : 0);
+    gl.uniform1f(U("smoke"), 0.2 + 0.6 * Math.max(boost, Math.abs(roll)));
+    gl.uniform3f(uPlane, x, y, z);
+    gl.uniformMatrix3fv(uM, false, [...r, ...u, ...f]);
+    gl.uniform1f(uBoost, boost);
+    gl.uniform4fv(uRings, rings.flatMap(g => [g.x, g.y, g.z, g.a]));
+    if (inside) gl.uniform3f(uCam, x + f[0] + u[0] * 0.4, y + f[1] + u[1] * 0.4, z + f[2] + u[2] * 0.4);
+    else gl.uniform3f(uCam, cx, cy, cz);
+    gl.uniform1f(uTime, time);
+    gl.uniform1f(uSun, +$("sun").value);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    frames++;
+    if (now - mark > 1000) {
+      const fps = frames * 1000 / (now - mark);
+      $("info").textContent = `Весь мир: ${size} КБ. ${w}×${h}, ${Math.round(fps)} кадр/с`;
+      if (fps < 30) scale = Math.max(0.25, scale * 0.8);
+      else if (fps > 52) scale = Math.min(devicePixelRatio, scale * 1.2);
+      frames = 0;
+      mark = now;
+    }
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+} catch (err) {
+  $("info").textContent = "Ошибка: " + err.message;
+}
+</script>
+</body>
+</html>
